@@ -39,6 +39,26 @@ from ufo_sacred_geometry import (
     GeometryAST,
 )
 from ufo_sacred_geometry.mcp_server import MCPServer
+from ufo_sacred_geometry.ui_server import (
+    _BadInput,
+    _cors_origin,
+    _is_trusted_host,
+    _safe_rel,
+    _sanitize_params,
+    _sanitize_pattern,
+)
+
+_SAFE_TOKEN = None
+
+
+def _cli_token(value: Any) -> str:
+    """Filename-safe token for download names (theme, format)."""
+    import re
+    global _SAFE_TOKEN
+    if _SAFE_TOKEN is None:
+        _SAFE_TOKEN = re.compile(r"^[a-z0-9_]{1,32}$")
+    token = str(value or "").lower().strip()
+    return token if _SAFE_TOKEN.match(token) else "default"
 
 
 # -----------------------------------------------------------------------------
@@ -464,6 +484,8 @@ EMBEDDED_STUDIO_HTML = """<!DOCTYPE html>
 class StudioHTTPHandler(http.server.SimpleHTTPRequestHandler):
     """HTTP Request Handler serving static web studio and dynamic generation APIs."""
 
+    server_version = "SacredGeometry"
+
     def __init__(self, *args: Any, public_dir: str = "", **kwargs: Any) -> None:
         self.public_dir = public_dir
         super().__init__(*args, **kwargs)
@@ -472,7 +494,25 @@ class StudioHTTPHandler(http.server.SimpleHTTPRequestHandler):
         # Quiet standard logging to keep terminal tidy
         pass
 
+    def _deny_non_loopback_host(self) -> bool:
+        if not _is_trusted_host(self.headers.get("Host", "")):
+            body = b'{"error": "Forbidden: non-loopback Host header"}'
+            self.send_response(403)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return True
+        return False
+
+    def _guarded_params(self, query: Dict[str, List[str]]) -> Dict[str, Any]:
+        """Coerce + clamp query params; raises _BadInput (400)."""
+        flat = {k: v[0] for k, v in query.items()}
+        return _sanitize_params(flat)
+
     def do_GET(self) -> None:
+        if self._deny_non_loopback_host():
+            return
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         query = urllib.parse.parse_qs(parsed.query)
@@ -480,19 +520,26 @@ class StudioHTTPHandler(http.server.SimpleHTTPRequestHandler):
         if path in ("/api/presets", "/presets"):
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
-            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Origin", _cors_origin(self))
+            self.send_header("Vary", "Origin")
+            self.send_header("X-Content-Type-Options", "nosniff")
             self.end_headers()
             data = [p.to_dict() for p in list_presets()]
             self.wfile.write(json.dumps(data, indent=2).encode("utf-8"))
             return
 
         elif path == "/api/generate":
-            pattern = query.get("pattern", ["flower_of_life"])[0]
-            theme = query.get("theme", ["gold"])[0]
-            radius = float(query.get("radius", [100.0])[0])
-            iterations = int(query.get("iterations", [2])[0])
-            scale = float(query.get("scale", [1.0])[0])
-            fmt = query.get("format", ["svg"])[0]
+            try:
+                pattern = _sanitize_pattern(query.get("pattern", ["flower_of_life"])[0])
+                theme = _cli_token(query.get("theme", ["gold"])[0])
+                params = self._guarded_params(query)
+                radius = float(params.get("radius", 100.0))
+                iterations = max(1, min(12, int(params.get("iterations", params.get("rings", 2)))))
+                scale = float(params.get("scale", 1.0))
+                fmt = _cli_token(query.get("format", ["svg"])[0])
+            except _BadInput as e:
+                self._send_cli_error(str(e))
+                return
 
             ast = generate_pattern(pattern, radius=radius, iterations=iterations, theme=theme)
             if abs(scale - 1.0) > 1e-4:
@@ -501,25 +548,34 @@ class StudioHTTPHandler(http.server.SimpleHTTPRequestHandler):
             if fmt == "json":
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
-                self.send_header("Access-Control-Allow-Origin", "*")
+                self.send_header("Access-Control-Allow-Origin", _cors_origin(self))
+                self.send_header("Vary", "Origin")
+                self.send_header("X-Content-Type-Options", "nosniff")
                 self.end_headers()
                 self.wfile.write(ast.to_json().encode("utf-8"))
             else:
                 svg_data = export_svg(ast, theme=theme)
                 self.send_response(200)
                 self.send_header("Content-Type", "image/svg+xml")
-                self.send_header("Access-Control-Allow-Origin", "*")
+                self.send_header("Access-Control-Allow-Origin", _cors_origin(self))
+                self.send_header("Vary", "Origin")
+                self.send_header("X-Content-Type-Options", "nosniff")
                 self.end_headers()
                 self.wfile.write(svg_data.encode("utf-8"))
             return
 
         elif path == "/api/export":
-            pattern = query.get("pattern", ["flower_of_life"])[0]
-            theme = query.get("theme", ["gold"])[0]
-            radius = float(query.get("radius", [100.0])[0])
-            iterations = int(query.get("iterations", [2])[0])
-            scale = float(query.get("scale", [1.0])[0])
-            fmt = query.get("format", ["svg"])[0].lower()
+            try:
+                pattern = _sanitize_pattern(query.get("pattern", ["flower_of_life"])[0])
+                theme = _cli_token(query.get("theme", ["gold"])[0])
+                params = self._guarded_params(query)
+                radius = float(params.get("radius", 100.0))
+                iterations = max(1, min(12, int(params.get("iterations", params.get("rings", 2)))))
+                scale = float(params.get("scale", 1.0))
+                fmt = _cli_token(query.get("format", ["svg"])[0])
+            except _BadInput as e:
+                self._send_cli_error(str(e))
+                return
 
             ast = generate_pattern(pattern, radius=radius, iterations=iterations, theme=theme)
             if abs(scale - 1.0) > 1e-4:
@@ -547,14 +603,15 @@ class StudioHTTPHandler(http.server.SimpleHTTPRequestHandler):
             self.send_header("Content-Type", mime)
             self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
             self.send_header("Content-Length", str(len(payload)))
-            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Origin", _cors_origin(self))
+            self.send_header("Vary", "Origin")
+            self.send_header("X-Content-Type-Options", "nosniff")
             self.end_headers()
             self.wfile.write(payload)
             return
 
-        # Serve static studio UI
+        # Serve static studio UI (fixed filename only — no user input in path)
         if path in ("/", "/index.html"):
-            # Check if custom public/index.html exists
             public_index = os.path.join(self.public_dir, "index.html")
             if os.path.isfile(public_index):
                 with open(public_index, "rb") as f:
@@ -565,12 +622,34 @@ class StudioHTTPHandler(http.server.SimpleHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(content)))
+            self.send_header("X-Content-Type-Options", "nosniff")
             self.end_headers()
             self.wfile.write(content)
             return
 
-        # Default fallback
-        super().do_GET()
+        # Default fallback: path contained to public_dir (never CWD escape)
+        clean = _safe_rel(path)
+        if clean:
+            base = os.path.realpath(self.public_dir or ".")
+            target = os.path.realpath(os.path.join(base, clean))
+            if target.startswith(base + os.sep) and os.path.isfile(target):
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(os.path.getsize(target)))
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.end_headers()
+                with open(target, "rb") as f:
+                    self.wfile.write(f.read())
+                return
+        self.send_error(404, "Not found")
+
+    def _send_cli_error(self, message: str) -> None:
+        body = json.dumps({"error": message}).encode("utf-8")
+        self.send_response(400)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
 
 
 # -----------------------------------------------------------------------------

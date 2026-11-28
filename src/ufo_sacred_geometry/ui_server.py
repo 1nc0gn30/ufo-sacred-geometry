@@ -33,6 +33,134 @@ except ImportError:
 SERVER_START_TIME = time.time()
 GENERATION_COUNT = 0
 
+_TRUSTED_HOSTS = ("127.0.0.1", "localhost", "::1")
+
+# Max JSON request body: 1 MiB. Anything larger is a 413, never read fully.
+_MAX_JSON_BODY = 1_048_576
+
+# Pattern ids are single snake_case tokens (also used for download filenames
+# and SVG titles — no slashes, quotes, or header metacharacters).
+_PATTERN_RE = None  # compiled lazily (see _sanitize_pattern)
+
+# Numeric generation-input clamps: key -> (kind, min, max). Anything outside
+# raises _BadInput (400) instead of hanging the generator thread (DoS) or
+# crashing with a 500.
+_INT_PARAMS = {
+    "rings": (1, 12), "turns": (1, 24), "harmonics_count": (1, 64),
+    "nodal_lines": (1, 128), "count": (1, 5000), "arms": (1, 24),
+    "circles_per_arm": (1, 500), "circles_count": (1, 2000),
+    "symmetry": (1, 64), "strands": (1, 128), "lotus_petals": (1, 64),
+    "iterations": (1, 12),
+}
+_FLOAT_PARAMS = {
+    "radius": (0.1, 5000.0), "size": (0.1, 5000.0),
+    "scale": (0.1, 5000.0), "scaling": (0.1, 500.0),
+    "node_radius": (0.1, 500.0), "stroke_width": (0.1, 20.0),
+    "rot_x": (-100.0, 100.0), "rot_y": (-100.0, 100.0),
+    "growth_factor": (1.0, 3.0), "divergence_angle_deg": (0.0, 360.0),
+    "dot_radius": (0.1, 50.0), "spiral_tightness": (0.1, 10.0),
+    "major_radius": (1.0, 5000.0), "minor_radius": (1.0, 5000.0),
+}
+
+
+class _BadInput(ValueError):
+    """Malformed user input that must surface as HTTP 400 (never 500)."""
+
+
+def _is_trusted_host(value) -> bool:
+    """True only for loopback Host headers (DNS-rebinding guard)."""
+    if not value:
+        return False
+    host = str(value).split("@")[-1].split(",")[0].strip()
+    if host.startswith("["):
+        return host[1:].split("]")[0].lower() in _TRUSTED_HOSTS
+    try:
+        import ipaddress as _ip
+        candidate = host.split(":")[0] if host.count(":") == 1 and "." in host else host
+        if _ip.ip_address(candidate).is_loopback:
+            return True
+    except ValueError:
+        pass
+    return host.split(":")[0].strip().lower() in _TRUSTED_HOSTS
+
+
+def _is_local_origin(origin) -> bool:
+    """True for no Origin (CLI/curl/same-origin GET) or a localhost origin."""
+    if not origin:
+        return True
+    try:
+        from urllib.parse import urlparse
+        u = urlparse(origin)
+    except Exception:
+        return False
+    return u.scheme in ("http", "https") and (u.hostname or "") in _TRUSTED_HOSTS
+
+
+def _cors_origin(handler) -> str:
+    origin = handler.headers.get("Origin", "")
+    return origin if origin and _is_local_origin(origin) else "http://127.0.0.1"
+
+
+def _safe_rel(raw: str) -> str:
+    """Request path -> safe relative path inside a static dir; '' if it tries
+    to climb out with '..' or is absolute/drive-qualified."""
+    from urllib.parse import unquote
+    rel = unquote(str(raw or "")).replace("\\", "/").lstrip("/")
+    parts = [p for p in rel.split("/") if p not in ("", ".")]
+    if any(p == ".." for p in parts) or ":" in (parts[0] if parts else ""):
+        return ""
+    return "/".join(parts)
+
+
+def _sanitize_pattern(pattern: Any) -> str:
+    """Restrict pattern ids to snake_case tokens (filenames/SVG-safe)."""
+    import re
+    global _PATTERN_RE
+    if _PATTERN_RE is None:
+        _PATTERN_RE = re.compile(r"^[a-z0-9_]{1,64}$")
+    token = str(pattern or "flower_of_life").lower().strip().replace("-", "_")
+    if not _PATTERN_RE.match(token):
+        raise _BadInput("field 'pattern' must be a snake_case token")
+    return token
+
+
+def _sanitize_params(raw: Any) -> Dict[str, Any]:
+    """Coerce + clamp generation inputs. Unknown keys pass through as
+    strings; numeric keys outside range raise _BadInput (400)."""
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise _BadInput("parameters must be an object")
+    out: Dict[str, Any] = {}
+    for key, val in raw.items():
+        if not isinstance(key, str) or len(key) > 64:
+            continue
+        if key in _INT_PARAMS:
+            lo, hi = _INT_PARAMS[key]
+            try:
+                num = int(val)
+            except (TypeError, ValueError):
+                raise _BadInput(f"field '{key}' must be an integer")
+            out[key] = max(lo, min(hi, num))
+        elif key in _FLOAT_PARAMS:
+            lo, hi = _FLOAT_PARAMS[key]
+            try:
+                num = float(val)
+            except (TypeError, ValueError):
+                raise _BadInput(f"field '{key}' must be numeric")
+            if num != num or num in (float("inf"), float("-inf")):
+                raise _BadInput(f"field '{key}' must be numeric")
+            out[key] = max(lo, min(hi, num))
+        elif isinstance(val, str):
+            out[key] = val[:512]
+        elif isinstance(val, bool):
+            out[key] = val
+        elif isinstance(val, (int, float)):
+            out[key] = val
+        # Other types (lists/dicts/None) are dropped: generators only read
+        # scalars and strings.
+    return out
+
 
 # ---------------------------------------------------------------------------
 # Core Presets & Helper Generator Dispatcher
@@ -633,16 +761,56 @@ def export_ast_to_obj(ast: GeometryAST) -> str:
 class SacredGeometryRequestHandler(BaseHTTPRequestHandler):
     """Threading HTTP Handler serving static UI assets and REST API endpoints."""
 
-    server_version = "SacredGeometryStudio/2.5.0"
+    server_version = "SacredGeometry"
+
+    def end_headers(self):
+        # Hardened on every response. No X-Frame-Options on purpose: it cannot
+        # express an allowlist and SAMEORIGIN would break the first-party
+        # Studio embed on :3000; the CSP frame-ancestors allowlist is the policy.
+        # NOTE: script/style 'unsafe-inline' covers this page's own first-party
+        # app logic (audited: no eval, no remote code, scripts same-origin).
+        # Google Fonts allowlisted for the studio typefaces.
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header(
+            "Content-Security-Policy",
+            "default-src 'self'; "
+            "script-src 'self' 'unsafe-inline'; "
+            "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
+            "img-src 'self' data:; "
+            "font-src 'self' data: https://fonts.gstatic.com; "
+            "connect-src 'self' http://127.0.0.1:* http://localhost:*; "
+            "frame-ancestors 'self' http://127.0.0.1:3000 http://localhost:3000 http://127.0.0.1:* http://localhost:* https://zoth.nullai.tech; "
+            "base-uri 'self'; "
+            "object-src 'none'",
+        )
+        super().end_headers()
+
+    def _deny_non_loopback_host(self) -> bool:
+        """Reject DNS-rebinding style Host headers with 403. True when denied."""
+        if not _is_trusted_host(self.headers.get("Host", "")):
+            body = b'{"error": "Forbidden: non-loopback Host header"}'
+            self.send_response(403)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return True
+        return False
 
     def do_OPTIONS(self) -> None:
         """Handle CORS pre-flight requests."""
+        if self._deny_non_loopback_host():
+            return
         self.send_response(HTTPStatus.NO_CONTENT)
         self._send_cors_headers()
+        self.send_header("Content-Length", "0")
         self.end_headers()
 
     def do_GET(self) -> None:
         """Route GET requests to static assets or REST endpoints."""
+        if self._deny_non_loopback_host():
+            return
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         query = urllib.parse.parse_qs(parsed.query)
@@ -687,24 +855,41 @@ class SacredGeometryRequestHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         """Route POST requests for parametric generation and exports."""
+        if self._deny_non_loopback_host():
+            return
+        if not _is_local_origin(self.headers.get("Origin")):
+            body = b'{"error": "cross-origin request blocked"}'
+            self.send_response(403)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
 
-        # Read JSON body
-        body = self._read_json_body()
+        # Read JSON body (raises _BadInput: oversize -> 413, malformed -> 400).
+        try:
+            body = self._read_json_body()
+        except _BadInput as e:
+            self._send_json({"error": str(e)}, status=413 if "too large" in str(e) else 400)
+            return
         pattern = body.get("pattern", "flower_of_life")
         params = body.get("parameters", body)
 
-        if path == "/api/generate":
-            self._handle_generate(pattern, params)
-        elif path == "/api/export-svg":
-            self._handle_export(pattern, params, "svg")
-        elif path == "/api/export-dxf":
-            self._handle_export(pattern, params, "dxf")
-        elif path == "/api/export-obj":
-            self._handle_export(pattern, params, "obj")
-        else:
-            self._send_json({"error": "Invalid POST endpoint", "path": path}, status=HTTPStatus.NOT_FOUND)
+        try:
+            if path == "/api/generate":
+                self._handle_generate(pattern, params)
+            elif path == "/api/export-svg":
+                self._handle_export(pattern, params, "svg")
+            elif path == "/api/export-dxf":
+                self._handle_export(pattern, params, "dxf")
+            elif path == "/api/export-obj":
+                self._handle_export(pattern, params, "obj")
+            else:
+                self._send_json({"error": "Invalid POST endpoint", "path": path}, status=HTTPStatus.NOT_FOUND)
+        except _BadInput as e:
+            self._send_json({"error": str(e)}, status=HTTPStatus.BAD_REQUEST)
 
     def _handle_get_presets(self) -> None:
         """Return preset catalog."""
@@ -712,6 +897,12 @@ class SacredGeometryRequestHandler(BaseHTTPRequestHandler):
 
     def _handle_generate(self, pattern: str, params: Dict[str, Any]) -> None:
         """Generate geometry and return AST + SVG preview + stats."""
+        try:
+            pattern = _sanitize_pattern(pattern)
+            params = _sanitize_params(params)
+        except _BadInput as e:
+            self._send_json({"status": "error", "message": str(e)}, status=HTTPStatus.BAD_REQUEST)
+            return
         try:
             t0 = time.perf_counter()
             ast = generate_pattern_ast(pattern, params)
@@ -728,10 +919,17 @@ class SacredGeometryRequestHandler(BaseHTTPRequestHandler):
             }
             self._send_json(response_data)
         except Exception as e:
-            self._send_json({"status": "error", "message": str(e)}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
+            print(f"[WARN] generate failed: {e}", file=sys.stderr)
+            self._send_json({"status": "error", "message": "Generation failed"}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
 
     def _handle_export(self, pattern: str, params: Dict[str, Any], fmt: str) -> None:
         """Export geometry in specific format with direct download headers."""
+        try:
+            pattern = _sanitize_pattern(pattern)
+            params = _sanitize_params(params)
+        except _BadInput as e:
+            self._send_json({"error": str(e)}, status=HTTPStatus.BAD_REQUEST)
+            return
         try:
             ast = generate_pattern_ast(pattern, params)
             filename = f"{pattern}_sacred_geometry.{fmt}"
@@ -758,7 +956,8 @@ class SacredGeometryRequestHandler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(payload)
         except Exception as e:
-            self._send_json({"status": "error", "message": str(e)}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
+            print(f"[WARN] export failed: {e}", file=sys.stderr)
+            self._send_json({"status": "error", "message": "Export failed"}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
 
     def _handle_get_stats(self) -> None:
         """Return engine operational metrics."""
@@ -808,15 +1007,26 @@ class SacredGeometryRequestHandler(BaseHTTPRequestHandler):
         self.wfile.write(payload)
 
     def _find_public_file(self, rel_path: str) -> Optional[Path]:
-        """Search for a file in public/ relative to package, cwd, or repo root."""
+        """Search for a file in public/ relative to package, cwd, or repo root.
+
+        Traversal-safe: _safe_rel drops '..'/absolute/drive segments and
+        resolve() enforces containment (no directory listings ever).
+        """
+        clean_rel = _safe_rel(rel_path)
+        if not clean_rel:
+            return None
         search_dirs = [
             Path(__file__).resolve().parent.parent.parent / "public",
             Path.cwd() / "public",
             Path(__file__).resolve().parent / "public",
         ]
         for d in search_dirs:
-            target = (d / rel_path).resolve()
-            if target.exists() and target.is_file():
+            try:
+                base = d.resolve()
+                target = (base / clean_rel).resolve()
+            except (OSError, RuntimeError):
+                continue
+            if str(target).startswith(str(base) + os.sep) and target.is_file():
                 return target
         return None
 
@@ -847,7 +1057,8 @@ class SacredGeometryRequestHandler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(content)
         except Exception as e:
-            self._send_json({"error": f"Failed to serve file: {e}"}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
+            print(f"[WARN] serve file failed: {e}", file=sys.stderr)
+            self._send_json({"error": "Failed to serve file"}, status=HTTPStatus.INTERNAL_SERVER_ERROR)
 
     def _send_json(self, data: Any, status: HTTPStatus = HTTPStatus.OK) -> None:
         """Serialize and send JSON response."""
@@ -860,21 +1071,32 @@ class SacredGeometryRequestHandler(BaseHTTPRequestHandler):
         self.wfile.write(payload)
 
     def _send_cors_headers(self) -> None:
-        """Send open CORS headers."""
-        self.send_header("Access-Control-Allow-Origin", "*")
+        """Trusted-origin CORS echo (never '*') + Vary."""
+        self.send_header("Access-Control-Allow-Origin", _cors_origin(self))
+        self.send_header("Vary", "Origin")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Requested-With")
 
     def _read_json_body(self) -> Dict[str, Any]:
-        """Read and parse JSON body from incoming POST request."""
+        # Raises _BadInput (a ValueError): oversize -> 413, malformed -> 400.
         try:
-            length = int(self.headers.get("Content-Length", 0))
-            if length <= 0:
-                return {}
-            raw_body = self.rfile.read(length).decode("utf-8")
-            return json.loads(raw_body)
-        except Exception:
+            length = int(self.headers.get("Content-Length") or 0)
+        except (TypeError, ValueError):
+            length = 0
+        if length < 0:
+            length = 0
+        if length > _MAX_JSON_BODY:
+            raise _BadInput("Request body too large (max 1 MiB)")
+        if length == 0:
             return {}
+        try:
+            raw_body = self.rfile.read(length).decode("utf-8")
+            body = json.loads(raw_body.strip() or "{}")
+        except (UnicodeDecodeError, ValueError):
+            raise _BadInput("Malformed JSON body")
+        if not isinstance(body, dict):
+            raise _BadInput("JSON body must be an object")
+        return body
 
     def log_message(self, format: str, *args: Any) -> None:
         """Suppress noisy request logs in production while keeping errors."""

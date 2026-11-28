@@ -140,4 +140,6 @@ def test_ui_server_cors_options(live_server):
     req = urllib.request.Request(f"{live_server}/api/generate", method="OPTIONS")
     with urllib.request.urlopen(req) as resp:
         assert resp.status == 204
-        assert resp.headers.get("Access-Control-Allow-Origin") == "*"
+        # Hardened: trusted-origin echo, never '*'.
+        assert resp.headers.get("Access-Control-Allow-Origin") == "http://127.0.0.1"
+        assert resp.headers.get("Vary") == "Origin"
