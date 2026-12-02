@@ -859,7 +859,7 @@
       <img src="assets/icon.png" alt="UFO Sacred Geometry Studio Logo" style="width:36px; height:36px; border-radius:8px; border:1px solid rgba(212,175,55,0.4); box-shadow:0 0 12px rgba(212,175,55,0.25); object-fit:contain;">
       <div class="brand-title">
         UFO Sacred Geometry Studio
-        <span class="badge" style="font-size:10px; background:rgba(255,255,255,0.06); color:#a1a1aa; margin-left:4px;">v2.5 SOVEREIGN</span>
+        <span class="badge" style="font-size:10px; background:rgba(255,255,255,0.06); color:#a1a1aa; margin-left:4px;">v2.6 SOVEREIGN</span>
         <span class="badge" id="licenseBadge" data-role="license-badge" style="background:rgba(16,185,129,0.15); border:1px solid rgba(16,185,129,0.4); color:#10B981;">✦ 100% FREE & UNLOCKED</span>
       </div>
     </div>
@@ -884,6 +884,9 @@
 
       <button class="btn btn-secondary" id="themeToggleBtn" onclick="toggleLightDarkTheme()" style="border:1px solid rgba(212,175,55,0.4); color:#d4af37; padding:4px 10px; font-size:12px;">
         <span id="themeToggleLabel">☀️ Light Mode</span>
+      </button>
+      <button class="btn btn-secondary" id="copyViewLinkBtn" type="button" aria-label="Copy shareable view link" style="border:1px solid rgba(212,175,55,0.4); color:#d4af37; padding:4px 10px; font-size:12px; cursor:pointer;">
+        ⧉ Copy view link
       </button>
 
       <button class="btn btn-secondary" onclick="toggleAutoRotate()" id="btn-spin" title="Auto-Rotate">
@@ -1972,8 +1975,88 @@
     }
 
     // Auto-start on DOM Load
+    // Shareable view links (?shape=&cat=&radius=&iter=&sym=&phi=). Prefill only.
+    const VIEW_CATS = ['all', 'sacred', 'crop', 'platonic', 'fractal'];
+    function clampNum(v, lo, hi) {
+      const n = parseFloat(v);
+      if (!isFinite(n)) return null;
+      return Math.min(hi, Math.max(lo, n));
+    }
+    function applyViewFromURL() {
+      if (window.__viewConsumed) return;
+      window.__viewConsumed = true;
+      let params;
+      try { params = new URLSearchParams(window.location.search || ''); } catch (e) { return; }
+      if (!params || Array.from(params.keys()).length === 0) return;
+      if (params.has('cat')) {
+        const c = String(params.get('cat') || '');
+        if (VIEW_CATS.includes(c)) {
+          const chip = Array.from(document.querySelectorAll('.chip')).find(el => (el.getAttribute('onclick') || '').indexOf("'" + c + "'") !== -1);
+          if (chip) chip.click();
+          else if (typeof state !== 'undefined') { state.currentCategory = c; }
+        }
+      }
+      const shape = params.get('shape');
+      if (shape && typeof PRESETS !== 'undefined' && PRESETS.some(p => p.id === shape)) selectPreset(shape);
+      const bounds = { radius: [50, 600], iterations: [1, 48], symmetry: [3, 32], phi: [0.5, 3], stroke: [0.5, 8], rotation: [0, 360], rings: [0, 8], fill: [0, 100] };
+      const keys = { radius: 'radius', iter: 'iterations', sym: 'symmetry', phi: 'phi', stroke: 'stroke', rot: 'rotation', rings: 'rings', fill: 'fill' };
+      for (const q of Object.keys(keys)) {
+        if (!params.has(q)) continue;
+        const v = clampNum(params.get(q), bounds[keys[q]][0], bounds[keys[q]][1]);
+        if (v === null) continue;
+        const slider = document.getElementById('param-' + keys[q]);
+        if (slider) slider.value = v;
+        if (typeof updateParam === 'function') updateParam(keys[q], v);
+      }
+      if (typeof generateGeometry === 'function') generateGeometry();
+      if (typeof renderPresetGrid === 'function') renderPresetGrid();
+    }
+    function buildViewLink() {
+      const params = new URLSearchParams();
+      if (typeof state !== 'undefined') {
+        if (state.currentPreset) params.set('shape', String(state.currentPreset).slice(0, 32));
+        if (state.currentCategory && state.currentCategory !== 'all') params.set('cat', String(state.currentCategory).slice(0, 16));
+        const p = state.params || {};
+        if (p.radius !== undefined) params.set('radius', String(p.radius).slice(0, 8));
+        if (p.iterations !== undefined) params.set('iter', String(p.iterations).slice(0, 8));
+        if (p.symmetry !== undefined) params.set('sym', String(p.symmetry).slice(0, 8));
+        if (p.phi !== undefined) params.set('phi', String(p.phi).slice(0, 8));
+      }
+      return window.location.origin + window.location.pathname + '?' + params.toString();
+    }
+    function copyViewLink(btn) {
+      const link = buildViewLink();
+      const done = () => {
+        if (!btn) return;
+        const orig = btn.textContent;
+        btn.textContent = '✓ View link copied';
+        setTimeout(() => { btn.textContent = orig; }, 1600);
+      };
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(link).then(done).catch(() => fallbackCopyViewLink(link, done));
+      } else {
+        fallbackCopyViewLink(link, done);
+      }
+    }
+    function fallbackCopyViewLink(link, done) {
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = link;
+        ta.setAttribute('readonly', '');
+        ta.style.position = 'absolute';
+        ta.style.left = '-9999px';
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        document.body.removeChild(ta);
+      } catch (e) { /* clipboard unavailable; link still built */ }
+      if (done) done();
+    }
     window.addEventListener('DOMContentLoaded', () => {
       initUI();
+      try { applyViewFromURL(); } catch (e) { /* deck initializes independently */ }
+      const cv = document.getElementById('copyViewLinkBtn');
+      if (cv) cv.addEventListener('click', function () { copyViewLink(cv); });
     });
   </script>
 
